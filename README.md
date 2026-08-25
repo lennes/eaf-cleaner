@@ -12,7 +12,7 @@ Run from this repository:
 python3 eaf_cleaner.py eaf_files
 ```
 
-By default, cleaned files are written to `output/` next to the input folder (created automatically if missing).
+By default, cleaned files are written to `./output` under the current working directory (the folder where you run the script), preserving relative subpaths from the input root.
 
 Optional flags:
 

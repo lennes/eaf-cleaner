@@ -144,7 +144,7 @@ def main() -> int:
         "--output-dir",
         help=(
             "Directory where cleaned .eaf copies are written. "
-            "Default: sibling 'output' folder next to the input directory."
+            "Default: ./output under the current working directory."
         ),
     )
     parser.add_argument(
@@ -168,7 +168,7 @@ def main() -> int:
     if args.output_dir:
         output_dir = Path(args.output_dir).resolve()
     else:
-        output_dir = root_dir.parent / "output"
+        output_dir = (Path.cwd() / "output").resolve()
 
     if output_dir == root_dir:
         print("Error: --output-dir must be different from input directory", file=sys.stderr)
