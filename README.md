@@ -40,6 +40,8 @@ Preview changes with per-file details:
 python3 eaf_cleaner.py eaf_files --dry-run --verbose
 ```
 
+If a file has no matching `MEDIA_DESCRIPTOR`, the script prints the `MEDIA_URL` and `RELATIVE_MEDIA_URL` values it found to help with debugging.
+
 Preview full line-level changes:
 
 ```bash

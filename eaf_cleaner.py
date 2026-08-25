@@ -17,6 +17,14 @@ def get_basename_from_urls(media_url: str, relative_url: str) -> str:
     return ""
 
 
+def print_detail_block(lines: list[str], *, file=sys.stdout) -> None:
+    if not lines:
+        return
+    print(f"  - {lines[0]}", file=file)
+    for line in lines[1:]:
+        print(f"    {line}", file=file)
+
+
 def resolve_output_path(
     source_eaf_path: Path,
     root_dir: Path,
@@ -29,8 +37,8 @@ def resolve_output_path(
     return output_dir / source_eaf_path.relative_to(root_dir)
 
 
-def clean_eaf_content(text: str, wav_pattern: re.Pattern[str]) -> tuple[bool, str, str, list[str]]:
-    changes: list[str] = []
+def clean_eaf_content(text: str, wav_pattern: re.Pattern[str]) -> tuple[bool, str, str, list[list[str]]]:
+    changes: list[list[str]] = []
 
     header_match = HEADER_RE.search(text)
     if header_match is None:
@@ -56,6 +64,14 @@ def clean_eaf_content(text: str, wav_pattern: re.Pattern[str]) -> tuple[bool, st
             matching_wav_descriptors.append(idx)
 
     if len(matching_wav_descriptors) != 1:
+        for idx, (_, media_url, relative_url) in enumerate(descriptor_values, start=1):
+            changes.append(
+                [
+                    f"MEDIA_DESCRIPTOR {idx}",
+                    f'MEDIA_URL="{media_url}"',
+                    f'RELATIVE_MEDIA_URL="{relative_url}"',
+                ]
+            )
         return (
             False,
             f"Expected exactly 1 matching .wav MEDIA_DESCRIPTOR, found {len(matching_wav_descriptors)}",
@@ -67,9 +83,9 @@ def clean_eaf_content(text: str, wav_pattern: re.Pattern[str]) -> tuple[bool, st
     wav_name, original_media_url, original_relative_url = descriptor_values[kept_idx]
     clean_url = f"./{wav_name}"
     if original_media_url != clean_url:
-        changes.append(f'MEDIA_URL: "{original_media_url}" -> "{clean_url}"')
+        changes.append(["MEDIA_URL", f'"{original_media_url}" -> "{clean_url}"'])
     if original_relative_url != clean_url:
-        changes.append(f'RELATIVE_MEDIA_URL: "{original_relative_url}" -> "{clean_url}"')
+        changes.append(["RELATIVE_MEDIA_URL", f'"{original_relative_url}" -> "{clean_url}"'])
 
     kept_descriptor_text = descriptors[kept_idx].group(0)
     updated_kept_text, media_subs = re.subn(
@@ -121,13 +137,11 @@ def clean_eaf_content(text: str, wav_pattern: re.Pattern[str]) -> tuple[bool, st
 
     if removed_descriptors:
         removed_descriptors.reverse()
-        changes.append(
-            f"Removed {len(removed_descriptors)} MEDIA_DESCRIPTOR(s): {', '.join(removed_descriptors)}"
-        )
+        changes.append([f"Removed {len(removed_descriptors)} MEDIA_DESCRIPTOR(s): {', '.join(removed_descriptors)}"])
 
     updated_text = text[: header_match.start(2)] + updated_header_content + text[header_match.end(2) :]
     if updated_text == text:
-        changes.append("No textual changes needed")
+        changes.append(["No textual changes needed"])
 
     return True, f"Kept {wav_name}", updated_text, changes
 
@@ -137,7 +151,7 @@ def clean_eaf_file(
     target_eaf_path: Path,
     wav_pattern: re.Pattern[str],
     dry_run: bool = False,
-) -> tuple[bool, str, str, list[str]]:
+) -> tuple[bool, str, str, list[list[str]]]:
     with source_eaf_path.open("r", encoding="utf-8", newline="") as infile:
         source_text = infile.read()
 
@@ -283,10 +297,12 @@ def main() -> int:
         if ok:
             changed += 1
             action = "Would write cleaned copy" if args.dry_run else "Wrote cleaned copy"
-            print(f"{action}: {eaf_path} ({message} -> {target_path})")
+            print(f"{action}: {eaf_path}")
+            print(f"  Output: {target_path}")
+            print(f"  Match: {message}")
             if args.verbose:
                 for change in changes:
-                    print(f"  - {change}")
+                    print_detail_block(change)
                 if args.show_diff:
                     with eaf_path.open("r", encoding="utf-8", newline="") as infile:
                         original_text = infile.read()
@@ -304,7 +320,10 @@ def main() -> int:
                 replacement_candidates.append((eaf_path, updated_text))
         else:
             failed += 1
-            print(f"Skipped: {eaf_path} ({message})", file=sys.stderr)
+            print(f"Skipped: {eaf_path}", file=sys.stderr)
+            print(f"  Reason: {message}", file=sys.stderr)
+            for change in changes:
+                print_detail_block(change, file=sys.stderr)
 
     if args.replace_originals and failed == 0:
         for source_path, updated_text in replacement_candidates:
