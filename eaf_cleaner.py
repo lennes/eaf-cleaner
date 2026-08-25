@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import difflib
 import re
 import sys
 from pathlib import Path
@@ -16,23 +17,29 @@ def get_basename_from_urls(media_url: str, relative_url: str) -> str:
     return ""
 
 
-def clean_eaf_file(
+def resolve_output_path(
     source_eaf_path: Path,
-    target_eaf_path: Path,
-    wav_pattern: re.Pattern[str],
-    dry_run: bool = False,
-) -> tuple[bool, str]:
-    with source_eaf_path.open("r", encoding="utf-8", newline="") as infile:
-        text = infile.read()
+    root_dir: Path,
+    output_mode: str,
+    output_dir: Path,
+    source_output_subdir: str,
+) -> Path:
+    if output_mode == "source-folder":
+        return source_eaf_path.parent / source_output_subdir / source_eaf_path.name
+    return output_dir / source_eaf_path.relative_to(root_dir)
+
+
+def clean_eaf_content(text: str, wav_pattern: re.Pattern[str]) -> tuple[bool, str, str, list[str]]:
+    changes: list[str] = []
 
     header_match = HEADER_RE.search(text)
     if header_match is None:
-        return False, "Missing HEADER element"
+        return False, "Missing HEADER element", text, changes
 
     header_content = header_match.group(2)
     descriptors = list(MEDIA_DESCRIPTOR_RE.finditer(header_content))
     if not descriptors:
-        return False, "No MEDIA_DESCRIPTOR elements found"
+        return False, "No MEDIA_DESCRIPTOR elements found", text, changes
 
     matching_wav_descriptors: list[int] = []
     descriptor_values: list[tuple[str, str, str]] = []
@@ -52,11 +59,17 @@ def clean_eaf_file(
         return (
             False,
             f"Expected exactly 1 matching .wav MEDIA_DESCRIPTOR, found {len(matching_wav_descriptors)}",
+            text,
+            changes,
         )
 
     kept_idx = matching_wav_descriptors[0]
-    wav_name = descriptor_values[kept_idx][0]
+    wav_name, original_media_url, original_relative_url = descriptor_values[kept_idx]
     clean_url = f"./{wav_name}"
+    if original_media_url != clean_url:
+        changes.append(f'MEDIA_URL: "{original_media_url}" -> "{clean_url}"')
+    if original_relative_url != clean_url:
+        changes.append(f'RELATIVE_MEDIA_URL: "{original_relative_url}" -> "{clean_url}"')
 
     kept_descriptor_text = descriptors[kept_idx].group(0)
     updated_kept_text, media_subs = re.subn(
@@ -66,7 +79,7 @@ def clean_eaf_file(
         count=1,
     )
     if media_subs != 1:
-        return False, "Matching descriptor is missing MEDIA_URL attribute"
+        return False, "Matching descriptor is missing MEDIA_URL attribute", text, changes
 
     updated_kept_text, relative_subs = re.subn(
         r'(\bRELATIVE_MEDIA_URL\s*=\s*")[^"]*(")',
@@ -75,9 +88,10 @@ def clean_eaf_file(
         count=1,
     )
     if relative_subs != 1:
-        return False, "Matching descriptor is missing RELATIVE_MEDIA_URL attribute"
+        return False, "Matching descriptor is missing RELATIVE_MEDIA_URL attribute", text, changes
 
     updated_header_content = header_content
+    removed_descriptors: list[str] = []
     for idx in reversed(range(len(descriptors))):
         descriptor = descriptors[idx]
         start = descriptor.start()
@@ -102,15 +116,41 @@ def clean_eaf_file(
         updated_header_content = (
             updated_header_content[:removal_start] + updated_header_content[removal_end:]
         )
+        removed_name = descriptor_values[idx][0] or "<unknown>"
+        removed_descriptors.append(removed_name)
+
+    if removed_descriptors:
+        removed_descriptors.reverse()
+        changes.append(
+            f"Removed {len(removed_descriptors)} MEDIA_DESCRIPTOR(s): {', '.join(removed_descriptors)}"
+        )
 
     updated_text = text[: header_match.start(2)] + updated_header_content + text[header_match.end(2) :]
+    if updated_text == text:
+        changes.append("No textual changes needed")
+
+    return True, f"Kept {wav_name}", updated_text, changes
+
+
+def clean_eaf_file(
+    source_eaf_path: Path,
+    target_eaf_path: Path,
+    wav_pattern: re.Pattern[str],
+    dry_run: bool = False,
+) -> tuple[bool, str, str, list[str]]:
+    with source_eaf_path.open("r", encoding="utf-8", newline="") as infile:
+        source_text = infile.read()
+
+    ok, message, updated_text, changes = clean_eaf_content(source_text, wav_pattern)
+    if not ok:
+        return ok, message, source_text, changes
 
     if not dry_run:
         target_eaf_path.parent.mkdir(parents=True, exist_ok=True)
         with target_eaf_path.open("w", encoding="utf-8", newline="") as outfile:
             outfile.write(updated_text)
 
-    return True, f"Kept {wav_name} -> {target_eaf_path}"
+    return ok, message, updated_text, changes
 
 
 def find_eaf_files(root_dir: Path) -> list[Path]:
@@ -148,9 +188,41 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--output-mode",
+        choices=("mirrored-root", "source-folder"),
+        default="mirrored-root",
+        help=(
+            "mirrored-root: write files under --output-dir preserving source subpaths; "
+            "source-folder: write each cleaned file under <source-file-folder>/<source-output-subdir>/."
+        ),
+    )
+    parser.add_argument(
+        "--source-output-subdir",
+        default="output",
+        help="Subdirectory name used only with --output-mode source-folder (default: output).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Analyze and report changes without writing files.",
+    )
+    parser.add_argument(
+        "--replace-originals",
+        action="store_true",
+        help=(
+            "After a successful non-dry run with zero failures, replace source files with the cleaned content. "
+            "No replacements are done if any file fails."
+        ),
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print per-file change details.",
+    )
+    parser.add_argument(
+        "--show-diff",
+        action="store_true",
+        help="With --verbose, print unified diffs for each changed file.",
     )
     args = parser.parse_args()
 
@@ -165,12 +237,27 @@ def main() -> int:
         print(f"Error: invalid --wav-pattern regex: {exc}", file=sys.stderr)
         return 2
 
+    if args.replace_originals and args.dry_run:
+        print("Error: --replace-originals cannot be used with --dry-run", file=sys.stderr)
+        return 2
+
+    if args.output_mode == "source-folder":
+        if args.output_dir:
+            print("Error: --output-dir cannot be used with --output-mode source-folder", file=sys.stderr)
+            return 2
+        if not args.source_output_subdir.strip():
+            print("Error: --source-output-subdir must not be empty", file=sys.stderr)
+            return 2
+        if "/" in args.source_output_subdir or "\\" in args.source_output_subdir:
+            print("Error: --source-output-subdir must be a single folder name", file=sys.stderr)
+            return 2
+
     if args.output_dir:
         output_dir = Path(args.output_dir).resolve()
     else:
         output_dir = (Path.cwd() / "output").resolve()
 
-    if output_dir == root_dir:
+    if args.output_mode == "mirrored-root" and output_dir == root_dir:
         print("Error: --output-dir must be different from input directory", file=sys.stderr)
         return 2
 
@@ -181,19 +268,60 @@ def main() -> int:
 
     changed = 0
     failed = 0
+    replacement_candidates: list[tuple[Path, str]] = []
     for eaf_path in eaf_files:
-        relative_path = eaf_path.relative_to(root_dir)
-        target_path = output_dir / relative_path
-        ok, message = clean_eaf_file(eaf_path, target_path, wav_pattern, dry_run=args.dry_run)
+        target_path = resolve_output_path(
+            source_eaf_path=eaf_path,
+            root_dir=root_dir,
+            output_mode=args.output_mode,
+            output_dir=output_dir,
+            source_output_subdir=args.source_output_subdir,
+        )
+        ok, message, updated_text, changes = clean_eaf_file(
+            eaf_path, target_path, wav_pattern, dry_run=args.dry_run
+        )
         if ok:
             changed += 1
             action = "Would write cleaned copy" if args.dry_run else "Wrote cleaned copy"
-            print(f"{action}: {eaf_path} ({message})")
+            print(f"{action}: {eaf_path} ({message} -> {target_path})")
+            if args.verbose:
+                for change in changes:
+                    print(f"  - {change}")
+                if args.show_diff:
+                    with eaf_path.open("r", encoding="utf-8", newline="") as infile:
+                        original_text = infile.read()
+                    if updated_text != original_text:
+                        diff_lines = difflib.unified_diff(
+                            original_text.splitlines(),
+                            updated_text.splitlines(),
+                            fromfile=str(eaf_path),
+                            tofile=str(target_path),
+                            lineterm="",
+                        )
+                        for line in diff_lines:
+                            print(f"    {line}")
+            if args.replace_originals:
+                replacement_candidates.append((eaf_path, updated_text))
         else:
             failed += 1
             print(f"Skipped: {eaf_path} ({message})", file=sys.stderr)
 
-    print(f"Done. Successful: {changed}, Failed: {failed}, Total: {len(eaf_files)}, Output: {output_dir}")
+    if args.replace_originals and failed == 0:
+        for source_path, updated_text in replacement_candidates:
+            with source_path.open("w", encoding="utf-8", newline="") as outfile:
+                outfile.write(updated_text)
+        print(f"Replaced original files: {len(replacement_candidates)}")
+    elif args.replace_originals and failed > 0:
+        print("Did not replace originals because some files failed validation.", file=sys.stderr)
+
+    output_summary = (
+        str(output_dir)
+        if args.output_mode == "mirrored-root"
+        else f"<source>/<{args.source_output_subdir}> per file directory"
+    )
+    print(
+        f"Done. Successful: {changed}, Failed: {failed}, Total: {len(eaf_files)}, Output: {output_summary}"
+    )
     return 1 if failed else 0
 
 
